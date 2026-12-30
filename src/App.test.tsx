@@ -294,6 +294,102 @@ it("refreshes untouched inherited fields while protecting edits in the same turn
     }),
   );
 });
+it("requires explicit confirmation when a Rei session draft changes from one run to a conversation", async () => {
+  let changed = () => {};
+  vi.mocked(api.events).mockImplementation(async (onChanged) => {
+    changed = onChanged;
+    return () => {};
+  });
+  vi.mocked(api.editAttribution).mockResolvedValue(undefined);
+  const run = {
+    ...data.turns[0],
+    source: "rei" as const,
+    session_id: "rei:pending",
+    end: null,
+    status: "unknown" as const,
+  };
+  const sibling = {
+    ...data.turns[0],
+    id: "rei:another:turn",
+    source: "rei" as const,
+    session_id: "rei:another",
+    native_session_id: "conversation",
+    start: Date.parse("2026-11-20T13:00Z"),
+    end: Date.parse("2026-11-20T14:00Z"),
+  };
+  const before: Snapshot = {
+    ...data,
+    turns: [run, sibling],
+    attribution: {
+      targets: [
+        { id: 39, owner: "demo", repo: "alpha", kind: "issue", number: 39 },
+      ],
+      assignments: [
+        {
+          scope: "session",
+          source: "rei",
+          work_id: "native:conversation",
+          target_id: 39,
+          category: "design",
+        },
+      ],
+      parents: [],
+    },
+  };
+  vi.mocked(api.snapshot).mockResolvedValue(before);
+  await mount();
+  fireEvent.click(
+    screen.getByRole("button", { name: /Sample project.*10:00/ }),
+  );
+  const dialog = within(screen.getByRole("dialog", { name: "Sample project" }));
+  const title = "セッションの Issue・PR 紐付け";
+  const summary = dialog.getByText(title, { selector: "summary" });
+  fireEvent.click(summary);
+  const editor = within(dialog.getByRole("group", { name: title }));
+  const url = editor.getByLabelText("GitHub の Issue・PR URL");
+  const category = editor.getByLabelText("作業区分");
+  const save = editor.getByRole("button", { name: "紐付けを保存" });
+  const draftUrl = "https://github.com/demo/beta/issues/40";
+  expect(editor.getByText(/この実行に適用します/)).toBeVisible();
+  fireEvent.change(url, { target: { value: draftUrl } });
+  fireEvent.change(category, { target: { value: "review" } });
+
+  vi.mocked(api.snapshot).mockResolvedValue({
+    ...before,
+    turns: [
+      {
+        ...run,
+        native_session_id: "conversation",
+        end: data.turns[0].end,
+        status: "completed",
+      },
+      sibling,
+    ],
+  });
+  await act(async () => changed());
+  expect(url).toHaveValue(draftUrl);
+  expect(category).toHaveValue("review");
+  await act(async () => fireEvent.submit(save.closest("form")!));
+  expect(api.editAttribution).not.toHaveBeenCalled();
+  expect(save).toBeDisabled();
+  fireEvent.click(summary);
+  fireEvent.click(summary);
+  expect(save).toBeDisabled();
+  expect(url).toHaveValue(draftUrl);
+  const confirm = editor.getByRole("button", {
+    name: "この会話への適用を確認",
+  });
+  fireEvent.click(confirm);
+  expect(api.editAttribution).not.toHaveBeenCalled();
+  expect(save).toBeEnabled();
+  await act(async () => fireEvent.click(save));
+  expect(api.editAttribution).toHaveBeenCalledExactlyOnceWith({
+    type: "assign",
+    scope: "session",
+    keys: [{ source: "rei", work_id: "native:conversation" }],
+    change: { mode: "link", url: draftUrl, category: "review" },
+  });
+});
 it("avoids a second forced human scan at startup but refreshes it on manual sync", async () => {
   await mount();
   await screen.findByText("同期済み");

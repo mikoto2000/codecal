@@ -35,10 +35,13 @@ export function WorkAssignmentEditor({
   saveAssignment: (edit: AttributionEdit) => Promise<void>;
 }) {
   const keys = turns.map((turn) => index.editKey(scope, turn));
+  const reiSessionKey =
+    scope === "session" && keys[0]?.source === "rei" ? keys[0].work_id : null;
+  const [confirmedReiKey, setConfirmedReiKey] = useState<string | null>(null);
+  const needsScopeConfirmation =
+    reiSessionKey !== null && reiSessionKey !== confirmedReiKey;
   const runScoped =
-    scope === "session" &&
-    turns[0].source === "rei" &&
-    keys[0].work_id === turns[0].session_id;
+    reiSessionKey !== null && reiSessionKey === turns[0].session_id;
   const assignments = turns.map((turn) => index.assignment(scope, turn));
   const first = assignments[0];
   const mixed = assignments.some(
@@ -82,7 +85,7 @@ export function WorkAssignmentEditor({
   const [result, setResult] = useState<{ error: boolean; message: string }>();
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || needsScopeConfirmation) return;
     setResult(undefined);
     try {
       await saveAssignment({
@@ -102,7 +105,13 @@ export function WorkAssignmentEditor({
   };
   return (
     <details className="work-editor">
-      <summary>{title}</summary>
+      <summary
+        onClick={() =>
+          setConfirmedReiKey((confirmed) => confirmed ?? reiSessionKey)
+        }
+      >
+        {title}
+      </summary>
       <form onSubmit={(event) => void save(event)}>
         <fieldset disabled={saving}>
           <legend>{title}</legend>
@@ -196,7 +205,28 @@ export function WorkAssignmentEditor({
               </label>
             </>
           )}
-          <button type="submit">紐付けを保存</button>
+          {needsScopeConfirmation && (
+            <>
+              <p role="status">
+                入力内容を保持しています。保存範囲が
+                {runScoped
+                  ? "この実行"
+                  : `会話セッション ${turns[0].native_session_id} 全体`}
+                に変わりました。
+              </p>
+              <button
+                type="button"
+                onClick={() => setConfirmedReiKey(reiSessionKey)}
+              >
+                {runScoped
+                  ? "この実行への適用を確認"
+                  : "この会話への適用を確認"}
+              </button>
+            </>
+          )}
+          <button type="submit" disabled={needsScopeConfirmation}>
+            紐付けを保存
+          </button>
         </fieldset>
         {result && (
           <p role={result.error ? "alert" : "status"}>{result.message}</p>

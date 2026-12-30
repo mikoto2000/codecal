@@ -1831,6 +1831,33 @@ test("Issue attribution: three sources, explicit edits, calendar regression and 
     await expect(restartedAlpha.locator(".work-totals")).toContainText(
       "延べ 0h 30m · 実 0h 22m",
     );
+
+    await reportToggle().click();
+    reiEvent("draft-conversation", 7, "AGENT_RUN_STARTED", "57", null);
+    await page
+      .getByRole("button", { name: /alpha.*19:57.*れい/ })
+      .click({ timeout: 40000 });
+    const draftEditor = await openEditor("セッション");
+    const draftUrl = draftEditor.getByLabel("GitHub の Issue・PR URL");
+    await expect(draftEditor.getByText(/この実行に適用します/)).toBeVisible();
+    await draftUrl.fill(other);
+    await draftEditor.getByLabel("作業区分").selectOption("review");
+    reiEvent("draft-conversation", 8, "AGENT_RUN_COMPLETED", "59");
+    await expect(
+      draftEditor.getByRole("button", { name: "この会話への適用を確認" }),
+    ).toBeVisible({ timeout: 40000 });
+    await expect(draftUrl).toHaveValue(other);
+    await expect(draftEditor.getByLabel("作業区分")).toHaveValue("review");
+    await expect(
+      draftEditor.getByRole("button", { name: "紐付けを保存" }),
+    ).toBeDisabled();
+    await draftUrl.press("Enter");
+    await close();
+    await reportToggle().click();
+    await expect(lateRunRow).toHaveCount(0);
+    await expect(restartedAlpha.locator(".work-totals")).toContainText(
+      "延べ 0h 32m · 実 0h 24m",
+    );
   } finally {
     await stop();
     db.close();
