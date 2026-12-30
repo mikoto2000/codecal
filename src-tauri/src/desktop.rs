@@ -1,3 +1,4 @@
+use crate::attribution::AttributionEdit;
 use crate::human_runtime::{HumanClearResult, HumanPreferences, HumanRuntime, HumanSyncStatus};
 use crate::store::{Progress, Snapshot, Store};
 use serde::{Deserialize, Serialize};
@@ -493,6 +494,21 @@ pub async fn snapshot(app: tauri::AppHandle, timezone: String) -> Result<Snapsho
     .await
     .map_err(|e| e.to_string())?
 }
+#[tauri::command]
+pub async fn edit_attribution(app: tauri::AppHandle, edit: AttributionEdit) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.try_state::<AppState>()
+            .ok_or("CodeCal がデータベースを準備しています")?
+            .store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .edit_attribution(edit)?;
+        let _ = app.emit("data-changed", ());
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 fn sync_app(app: &tauri::AppHandle) -> Result<Progress, String> {
     let state = app
         .try_state::<AppState>()
@@ -821,6 +837,7 @@ pub fn run() {
             bootstrap,
             save_config,
             snapshot,
+            edit_attribution,
             sync_logs,
             human_status,
             sync_human,

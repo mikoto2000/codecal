@@ -3,7 +3,7 @@ use crate::store::err;
 use rusqlite::{Connection, MAIN_DB};
 use std::path::Path;
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 pub(crate) const HUMAN_START_INDEX_SQL: &str = "CREATE INDEX human_activity_start ON human_activity_records(source_id,captured_at,native_id,duration_ms,effective_end,kind);";
 
 fn covering_period_index(conn: &Connection) -> Result<bool, String> {
@@ -73,7 +73,7 @@ fn validate_base(conn: &Connection) -> Result<(), String> {
     }
     Ok(())
 }
-fn validate(conn: &Connection) -> Result<(), String> {
+fn validate_v4(conn: &Connection) -> Result<(), String> {
     validate_base(conn)?;
     for (table, expected) in [
         (
@@ -87,6 +87,24 @@ fn validate(conn: &Connection) -> Result<(), String> {
     ] {
         if columns(conn, table)?.join(",") != expected {
             return Err("人間アクティビティキャッシュの構造に対応していません".into());
+        }
+    }
+    Ok(())
+}
+fn validate(conn: &Connection) -> Result<(), String> {
+    validate_v4(conn)?;
+    for (table, expected) in [
+        ("github_targets", "id,owner,repo,kind,number"),
+        (
+            "work_assignments",
+            "scope,source,work_id,target_id,category",
+        ),
+        ("github_pr_parents", "pr_id,issue_id"),
+    ] {
+        if columns(conn, table)?.join(",") != expected {
+            return Err(format!(
+                "DBの自動移行に対応していないテーブル構造です: {table}"
+            ));
         }
     }
     Ok(())
@@ -109,7 +127,7 @@ fn backup(conn: &Connection, path: &Path) -> Result<(), String> {
         .file_name()
         .ok_or("DBのファイル名が不正です")?
         .to_os_string();
-    name.push(".before-v4.bak");
+    name.push(format!(".before-v{VERSION}.bak"));
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -161,8 +179,10 @@ pub(crate) fn migrate(
         validate(conn)?;
     } else {
         // v3 was a validated baseline, not an uninitialized database.
-        if version == 3 {
-            validate_base(conn)?;
+        match version {
+            3 => validate_base(conn)?,
+            4 => validate_v4(conn)?,
+            _ => {}
         }
         on_migration();
         backup(conn, path)?;
@@ -233,8 +253,7 @@ pub(crate) fn migrate(
     tx.execute_batch("CREATE TABLE IF NOT EXISTS rei_event_sources(event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,path TEXT NOT NULL,project TEXT NOT NULL,native_id TEXT NOT NULL,offset INTEGER,PRIMARY KEY(event_id,path));
         CREATE TABLE IF NOT EXISTS rei_sync(path TEXT NOT NULL,project TEXT NOT NULL,sequence INTEGER NOT NULL,anchor TEXT NOT NULL,identity TEXT NOT NULL,PRIMARY KEY(path,project));
         CREATE TABLE IF NOT EXISTS rei_file_sync(path TEXT PRIMARY KEY,offset INTEGER NOT NULL,head TEXT NOT NULL,head_len INTEGER NOT NULL,identity TEXT NOT NULL);").map_err(err)?;
-    // v2 -> v3: establish a validated compatibility baseline. The historical
-    // claude_files cache is optional and is deliberately left untouched.
+    // v3 -> v4: initialize the human activity cache. Leave claude_files untouched.
     tx.execute_batch("CREATE TABLE IF NOT EXISTS human_activity_sources(
         source_id BLOB PRIMARY KEY,source_path TEXT NOT NULL,file_identity TEXT NOT NULL,
         reader_version INTEGER NOT NULL,last_sync INTEGER NOT NULL,
@@ -246,10 +265,32 @@ pub(crate) fn migrate(
         content_hash BLOB NOT NULL,effective_end INTEGER,
         PRIMARY KEY(source_id,native_id)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS human_activity_source_path ON human_activity_sources(source_path,last_sync);").map_err(err)?;
+    // v4 -> v5: assignments survive the rebuilding of derived AI history.
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS github_targets(
+            id INTEGER PRIMARY KEY, owner TEXT NOT NULL, repo TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('issue','pr')),
+            number INTEGER NOT NULL CHECK(number > 0),
+            UNIQUE(owner,repo,kind,number));
+        CREATE TABLE IF NOT EXISTS work_assignments(
+            scope TEXT NOT NULL CHECK(scope IN ('session','turn')),
+            source TEXT NOT NULL CHECK(source IN ('codex','rei','claude')),
+            work_id TEXT NOT NULL, target_id INTEGER REFERENCES github_targets(id),
+            category TEXT CHECK(category IN ('design','implementation','review')),
+            CHECK(target_id IS NOT NULL OR (scope='turn' AND category IS NULL)),
+            PRIMARY KEY(scope,source,work_id)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS github_pr_parents(
+            pr_id INTEGER PRIMARY KEY REFERENCES github_targets(id),
+            issue_id INTEGER NOT NULL REFERENCES github_targets(id),
+            CHECK(pr_id <> issue_id));
+    ",
+    )
+    .map_err(err)?;
     validate(&tx)?;
     ensure_period_index(&tx)?;
     tx.execute_batch(
-        "INSERT OR IGNORE INTO schema_migrations VALUES(1),(2),(3),(4); PRAGMA user_version=4;",
+        "INSERT OR IGNORE INTO schema_migrations VALUES(1),(2),(3),(4),(5); PRAGMA user_version=5;",
     )
     .map_err(err)?;
     tx.commit().map_err(err)

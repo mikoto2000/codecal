@@ -20,6 +20,7 @@ vi.mock("./api", () => ({
   api: {
     boot: vi.fn(),
     snapshot: vi.fn(),
+    editAttribution: vi.fn(),
     sync: vi.fn(),
     save: vi.fn(),
     project: vi.fn(),
@@ -110,6 +111,106 @@ const mount = async () => {
   render(<App initialDate="2026-11-20" />);
   await screen.findByRole("button", { name: /Sample project.*10:00/ });
 };
+it("edits a session from the turn dialog and opens the original turn from the Issue report", async () => {
+  let changed = () => {};
+  vi.mocked(api.events).mockImplementation(async (onChanged) => {
+    changed = onChanged;
+    return () => {};
+  });
+  vi.mocked(api.editAttribution)
+    .mockRejectedValueOnce("GitHub URL が無効です")
+    .mockImplementationOnce(async () => {
+      vi.mocked(api.snapshot).mockResolvedValue({
+        ...data,
+        attribution: {
+          targets: [
+            { id: 1, owner: "demo", repo: "alpha", kind: "issue", number: 39 },
+          ],
+          assignments: [
+            {
+              scope: "session",
+              source: "codex",
+              work_id: "s",
+              target_id: 1,
+              category: "design",
+            },
+          ],
+          parents: [],
+        },
+      });
+      changed();
+    });
+  await mount();
+  const totals = screen.getByRole("region", {
+    name: "表示期間の集計",
+  }).textContent;
+  fireEvent.click(
+    screen.getByRole("button", { name: /Sample project.*10:00/ }),
+  );
+  let dialog = within(screen.getByRole("dialog", { name: "Sample project" }));
+  fireEvent.click(
+    dialog.getByText("セッションの Issue・PR 紐付け", { selector: "summary" }),
+  );
+  const editor = within(
+    dialog.getByRole("group", { name: "セッションの Issue・PR 紐付け" }),
+  );
+  fireEvent.change(editor.getByLabelText("GitHub の Issue・PR URL"), {
+    target: { value: "https://example.com/demo/alpha/issues/39" },
+  });
+  fireEvent.click(editor.getByRole("button", { name: "紐付けを保存" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(
+    "GitHub URL が無効です",
+  );
+  fireEvent.change(editor.getByLabelText("GitHub の Issue・PR URL"), {
+    target: { value: "https://github.com/demo/alpha/issues/39" },
+  });
+  fireEvent.change(editor.getByLabelText("作業区分"), {
+    target: { value: "design" },
+  });
+  fireEvent.click(editor.getByRole("button", { name: "紐付けを保存" }));
+  expect(await dialog.findByRole("status")).toHaveTextContent(
+    "紐付けを保存しました",
+  );
+  expect(api.editAttribution).toHaveBeenLastCalledWith({
+    type: "assign",
+    scope: "session",
+    keys: [{ source: "codex", work_id: "s" }],
+    change: {
+      mode: "link",
+      url: "https://github.com/demo/alpha/issues/39",
+      category: "design",
+    },
+  });
+  fireEvent.click(dialog.getByRole("button", { name: "閉じる" }));
+  const reportSwitch = screen.getByRole("button", {
+    name: "Issue・PR",
+  });
+  fireEvent.click(reportSwitch);
+  const report = within(
+    screen.getByRole("region", { name: "Issue・PR の稼働時間" }),
+  );
+  fireEvent.click(await report.findByText("demo/alpha Issue #39"));
+  expect(report.getByText(/延べ 2h 0m · 実 2h 0m/)).toBeVisible();
+  expect(report.getByText(/Codex · セッション s/)).toBeVisible();
+  expect(report.getByText(/Sample project · 設計/)).toBeVisible();
+  fireEvent.click(report.getByRole("button", { name: /ターン詳細を開く/ }));
+  dialog = within(screen.getByRole("dialog", { name: "Sample project" }));
+  expect(dialog.getByText("合成ログから実装")).toBeVisible();
+  fireEvent.click(dialog.getByRole("button", { name: "閉じる" }));
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: "Sample project を表示" }),
+  );
+  expect(
+    report.getByText(/この期間に紐付けられた作業はありません/),
+  ).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: "Sample project を表示" }),
+  );
+  fireEvent.click(reportSwitch);
+  expect(
+    screen.getByRole("region", { name: "表示期間の集計" }).textContent,
+  ).toBe(totals);
+});
 it("avoids a second forced human scan at startup but refreshes it on manual sync", async () => {
   await mount();
   await screen.findByText("同期済み");
