@@ -57,6 +57,7 @@ import {
   summarizeDays,
 } from "./calendar";
 import type {
+  AttributionEdit,
   Config,
   Project,
   Snapshot,
@@ -237,11 +238,18 @@ export default function App({ initialDate }: { initialDate?: string }) {
       return ["UTC", "Asia/Tokyo", "Europe/London", "America/New_York"];
     }
   }, []);
-  const [selected, setSelected] = useState<Turn | null>(null),
+  const [selectedTurn, setSelected] = useState<Turn | null>(null),
     [selectedDay, setSelectedDay] = useState<string | null>(null),
     [showSettings, setShowSettings] = useState(false),
     [showDiagnostics, setShowDiagnostics] = useState(false),
     [excerpt, setExcerpt] = useState("");
+  const selected = useMemo(
+    () =>
+      selectedTurn &&
+      (data.turns.find((turn) => turn.id === selectedTurn.id) ?? selectedTurn),
+    [selectedTurn, data.turns],
+  );
+  const [savingAssignment, setSavingAssignment] = useState(false);
   const [metric, setMetric] = useState<"elapsed_ms" | "total_ms">("elapsed_ms"),
     [now, setNow] = useState(() => Date.now());
   const zone = config?.timezone ?? "UTC";
@@ -255,6 +263,15 @@ export default function App({ initialDate }: { initialDate?: string }) {
     const d = await api.snapshot(timezone);
     if (n === generation.current) setData(d);
   }, []);
+  const saveAssignment = async (edit: AttributionEdit) => {
+    setSavingAssignment(true);
+    try {
+      await api.editAttribution(edit);
+      await reload(zoneRef.current).catch((e) => setError(String(e)));
+    } finally {
+      setSavingAssignment(false);
+    }
+  };
   const synchronize = useCallback(
     async (human = true) => {
       setSyncing(true);
@@ -1663,6 +1680,8 @@ export default function App({ initialDate }: { initialDate?: string }) {
             turns={selectedGroup.members.map(({ turn }) => turn)}
             index={attribution}
             title="ブロックの Issue・PR 紐付け"
+            saving={savingAssignment}
+            saveAssignment={saveAssignment}
           />
         </Modal>
       )}
@@ -1750,12 +1769,16 @@ export default function App({ initialDate }: { initialDate?: string }) {
             turns={[selected]}
             index={attribution}
             title="ターンの Issue・PR 紐付け"
+            saving={savingAssignment}
+            saveAssignment={saveAssignment}
           />
           <WorkAssignmentEditor
             scope="session"
             turns={[selected]}
             index={attribution}
             title="セッションの Issue・PR 紐付け"
+            saving={savingAssignment}
+            saveAssignment={saveAssignment}
           />
           <button
             onClick={() =>

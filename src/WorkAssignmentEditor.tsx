@@ -1,25 +1,44 @@
 import { useState, type FormEvent } from "react";
-import { api } from "./api";
 import {
   categoryLabels,
   targetLabel,
   targetUrl,
-  workKey,
   type AttributionIndex,
 } from "./github-work";
-import type { AssignmentChange, Turn, WorkCategory, WorkScope } from "./types";
+import type {
+  AssignmentChange,
+  AttributionEdit,
+  Turn,
+  WorkCategory,
+  WorkScope,
+} from "./types";
+
+type Draft = {
+  mode?: AssignmentChange["mode"];
+  url?: string;
+  category?: WorkCategory | "";
+};
 
 export function WorkAssignmentEditor({
   turns,
   scope,
   index,
   title,
+  saving,
+  saveAssignment,
 }: {
   turns: Turn[];
   scope: WorkScope;
   index: AttributionIndex;
   title: string;
+  saving: boolean;
+  saveAssignment: (edit: AttributionEdit) => Promise<void>;
 }) {
+  const keys = turns.map((turn) => index.editKey(scope, turn));
+  const runScoped =
+    scope === "session" &&
+    turns[0].source === "rei" &&
+    keys[0].work_id === turns[0].session_id;
   const assignments = turns.map((turn) => index.assignment(scope, turn));
   const first = assignments[0];
   const mixed = assignments.some(
@@ -45,42 +64,40 @@ export function WorkAssignmentEditor({
     )
       ? index.targets.get(effective[0].target_id)
       : undefined;
-  const [mode, setMode] = useState<AssignmentChange["mode"]>(
-    !mixed && first?.target_id === null ? "exclude" : "link",
-  );
+  const [draft, setDraft] = useState<Draft>({});
+  const mode =
+    draft.mode ?? (!mixed && first?.target_id === null ? "exclude" : "link");
   const prefill = current ?? inherited;
-  const [url, setUrl] = useState(prefill ? targetUrl(prefill) : "");
-  const [category, setCategory] = useState<WorkCategory | "">(
-    current
+  const url = draft.url ?? (prefill ? targetUrl(prefill) : "");
+  const category =
+    draft.category ??
+    (current
       ? (first?.category ?? "")
       : inherited &&
           effective.every(
             (assignment) => assignment?.category === effective[0]?.category,
           )
         ? (effective[0]?.category ?? "")
-        : "",
-  );
-  const [saving, setSaving] = useState(false);
+        : "");
   const [result, setResult] = useState<{ error: boolean; message: string }>();
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    setSaving(true);
+    if (saving) return;
     setResult(undefined);
     try {
-      await api.editAttribution({
+      await saveAssignment({
         type: "assign",
         scope,
-        keys: turns.map((turn) => workKey(scope, turn)),
+        keys,
         change:
           mode === "link"
             ? { mode, url, category: category || null }
             : { mode },
       });
+      setDraft({});
       setResult({ error: false, message: "紐付けを保存しました。" });
     } catch (error) {
       setResult({ error: true, message: String(error) });
-    } finally {
-      setSaving(false);
     }
   };
   return (
@@ -108,9 +125,16 @@ export function WorkAssignmentEditor({
           </p>
           {scope === "session" && (
             <p className="hint">
-              {turns[0].source === "rei" && !turns[0].native_session_id
-                ? "セッション ID が記録されていないため、この実行に適用します。"
+              {runScoped
+                ? turns[0].native_session_id == null
+                  ? "セッション ID が記録されていないため、この実行に適用します。"
+                  : "会話 ID が記録される前に保存した、この実行の設定です。解除すると会話の設定が適用されます。"
                 : "個別指定のないターンに適用します。"}
+            </p>
+          )}
+          {inherited && (
+            <p className="hint">
+              入力した値は保存するまで保持し、未編集の項目には最新のセッション設定を表示します。
             </p>
           )}
           {turns.length > 1 && (
@@ -122,7 +146,10 @@ export function WorkAssignmentEditor({
             操作
             <select
               value={mode}
-              onChange={(e) => setMode(e.target.value as typeof mode)}
+              onChange={(e) => {
+                const mode = e.target.value as AssignmentChange["mode"];
+                setDraft((draft) => ({ ...draft, mode }));
+              }}
             >
               <option value="link">Issue・PR に紐付ける</option>
               {scope === "turn" && (
@@ -143,7 +170,10 @@ export function WorkAssignmentEditor({
                   type="url"
                   required
                   value={url}
-                  onChange={(e) => setUrl(e.target.value)}
+                  onChange={(e) => {
+                    const url = e.target.value;
+                    setDraft((draft) => ({ ...draft, url }));
+                  }}
                   placeholder="https://github.com/owner/repo/issues/1"
                 />
               </label>
@@ -151,9 +181,10 @@ export function WorkAssignmentEditor({
                 作業区分
                 <select
                   value={category}
-                  onChange={(e) =>
-                    setCategory(e.target.value as typeof category)
-                  }
+                  onChange={(e) => {
+                    const category = e.target.value as WorkCategory | "";
+                    setDraft((draft) => ({ ...draft, category }));
+                  }}
                 >
                   <option value="">未分類</option>
                   {Object.entries(categoryLabels).map(([value, label]) => (

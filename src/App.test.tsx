@@ -15,7 +15,7 @@ import {
   humanKinds,
 } from "./human-calendar";
 import { api } from "./api";
-import type { Snapshot, HumanActivity } from "./types";
+import type { Snapshot, HumanActivity, WorkCategory } from "./types";
 vi.mock("./api", () => ({
   api: {
     boot: vi.fn(),
@@ -210,6 +210,89 @@ it("edits a session from the turn dialog and opens the original turn from the Is
   expect(
     screen.getByRole("region", { name: "表示期間の集計" }).textContent,
   ).toBe(totals);
+});
+it("refreshes untouched inherited fields while protecting edits in the same turn dialog", async () => {
+  let changed = () => {};
+  vi.mocked(api.events).mockImplementation(async (onChanged) => {
+    changed = onChanged;
+    return () => {};
+  });
+  const seedDefault = (number: number, category: WorkCategory) => {
+    vi.mocked(api.snapshot).mockResolvedValue({
+      ...data,
+      attribution: {
+        targets: [
+          { id: number, owner: "demo", repo: "alpha", kind: "issue", number },
+        ],
+        assignments: [
+          {
+            scope: "session",
+            source: "codex",
+            work_id: "s",
+            target_id: number,
+            category,
+          },
+        ],
+        parents: [],
+      },
+    });
+  };
+  const url = (number: number) =>
+    `https://github.com/demo/alpha/issues/${number}`;
+  seedDefault(39, "design");
+  vi.mocked(api.editAttribution)
+    .mockImplementationOnce(async () => {
+      seedDefault(40, "review");
+      changed();
+    })
+    .mockImplementationOnce(async () => {
+      seedDefault(41, "implementation");
+      changed();
+    })
+    .mockResolvedValueOnce(undefined);
+  await mount();
+  fireEvent.click(
+    screen.getByRole("button", { name: /Sample project.*10:00/ }),
+  );
+  const dialog = within(screen.getByRole("dialog", { name: "Sample project" }));
+  const editor = (scope: string) => {
+    const title = `${scope}の Issue・PR 紐付け`;
+    fireEvent.click(dialog.getByText(title, { selector: "summary" }));
+    return within(dialog.getByRole("group", { name: title }));
+  };
+  const individual = editor("ターン");
+  const session = editor("セッション");
+  const urlLabel = "GitHub の Issue・PR URL";
+  const saveLabel = "紐付けを保存";
+  const saveDefault = (number: number, category: WorkCategory) => {
+    fireEvent.change(session.getByLabelText(urlLabel), {
+      target: { value: url(number) },
+    });
+    fireEvent.change(session.getByLabelText("作業区分"), {
+      target: { value: category },
+    });
+    fireEvent.click(session.getByRole("button", { name: saveLabel }));
+  };
+  expect(individual.getByLabelText(urlLabel)).toHaveValue(url(39));
+  expect(individual.getByLabelText("作業区分")).toHaveValue("design");
+  await act(async () => saveDefault(40, "review"));
+  expect(individual.getByLabelText(urlLabel)).toHaveValue(url(40));
+  expect(individual.getByLabelText("作業区分")).toHaveValue("review");
+  fireEvent.change(individual.getByLabelText(urlLabel), {
+    target: { value: url(42) },
+  });
+  await act(async () => saveDefault(41, "implementation"));
+  expect(individual.getByLabelText("作業区分")).toHaveValue("implementation");
+  expect(individual.getByLabelText(urlLabel)).toHaveValue(url(42));
+  fireEvent.click(individual.getByRole("button", { name: saveLabel }));
+  await waitFor(() =>
+    expect(api.editAttribution).toHaveBeenLastCalledWith({
+      type: "assign",
+      scope: "turn",
+      keys: [{ source: "codex", work_id: "s:t" }],
+      change: { mode: "link", url: url(42), category: "implementation" },
+    }),
+  );
 });
 it("avoids a second forced human scan at startup but refreshes it on manual sync", async () => {
   await mount();

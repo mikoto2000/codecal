@@ -1578,28 +1578,33 @@ test("Issue attribution: three sources, explicit edits, calendar regression and 
     "PRAGMA journal_mode=WAL; CREATE TABLE agent_events(project_id TEXT,sequence INTEGER,id TEXT,event_type TEXT,record TEXT,PRIMARY KEY(project_id,sequence)); CREATE TABLE turns(project_id TEXT,run_id TEXT,record TEXT);",
   );
   const insert = db.prepare("INSERT INTO agent_events VALUES('p',?,?,?,?)");
-  function reiRun(runId: string, sequence: number, start: string, end: string) {
-    for (const [type, minute] of [
-      ["AGENT_RUN_STARTED", start],
-      ["AGENT_RUN_COMPLETED", end],
-    ]) {
-      const id = `${runId}-${type}`;
-      insert.run(
-        sequence++,
+  function reiEvent(
+    runId: string,
+    sequence: number,
+    type: string,
+    minute: string,
+    sessionId: string | null = "issue-rei",
+  ) {
+    const id = `${runId}-${type}`;
+    insert.run(
+      sequence,
+      id,
+      type,
+      JSON.stringify({
         id,
+        version: 1,
+        runId,
+        sessionId,
+        projectId: "p",
         type,
-        JSON.stringify({
-          id,
-          version: 1,
-          runId,
-          sessionId: "issue-rei",
-          projectId: "p",
-          type,
-          timestamp: time(minute),
-          payload: {},
-        }),
-      );
-    }
+        timestamp: time(minute),
+        payload: {},
+      }),
+    );
+  }
+  function reiRun(runId: string, sequence: number, start: string, end: string) {
+    reiEvent(runId, sequence, "AGENT_RUN_STARTED", start);
+    reiEvent(runId, sequence + 1, "AGENT_RUN_COMPLETED", end);
   }
   reiRun("issue-implementation", 1, "05", "15");
   const issue = "https://github.com/demo/alpha/issues/39";
@@ -1620,13 +1625,23 @@ test("Issue attribution: three sources, explicit edits, calendar regression and 
     await expect(button).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByRole("main")).toHaveAttribute("aria-busy", "false");
   };
+  const openEditor = async (scope: string) => {
+    const editor = dialog()
+      .locator(".work-editor")
+      .filter({
+        has: page
+          .locator("summary")
+          .filter({ hasText: `${scope}の Issue・PR 紐付け` }),
+      });
+    if ((await editor.getAttribute("open")) === null)
+      await editor.locator("summary").click();
+    return editor;
+  };
   const edit = async (
     scope: string,
     action: { url: string; category?: string } | "exclude" | "clear",
   ) => {
-    const title = `${scope}の Issue・PR 紐付け`;
-    await dialog().locator("summary").filter({ hasText: title }).click();
-    const editor = dialog().getByRole("group", { name: title });
+    const editor = await openEditor(scope);
     await editor
       .getByLabel("操作")
       .selectOption(typeof action === "string" ? action : "link");
@@ -1635,7 +1650,7 @@ test("Issue attribution: three sources, explicit edits, calendar regression and 
       await editor.getByLabel("作業区分").selectOption(action.category ?? "");
     }
     await editor.getByRole("button", { name: "紐付けを保存" }).click();
-    await expect(dialog().getByText("紐付けを保存しました。")).toBeVisible();
+    await expect(editor.getByText("紐付けを保存しました。")).toBeVisible();
   };
   const setParent = async (prRow: Locator, url: string) => {
     await prRow.getByText("集計先 Issue を編集", { exact: true }).click();
@@ -1679,6 +1694,18 @@ test("Issue attribution: three sources, explicit edits, calendar regression and 
     await page.getByLabel("ブロックの表示単位").selectOption("turn");
     await page.getByRole("button", { name: /alpha.*19:00.*Codex/ }).click();
     await edit("セッション", { url: issue });
+    await close();
+    await page.getByRole("button", { name: /alpha.*19:27.*Codex/ }).click();
+    const individual = await openEditor("ターン");
+    const individualUrl = individual.getByLabel("GitHub の Issue・PR URL");
+    await expect(individualUrl).toHaveValue(issue);
+    await edit("セッション", { url: other, category: "design" });
+    await expect(individualUrl).toHaveValue(other);
+    await expect(individual.getByLabel("作業区分")).toHaveValue("design");
+    await individualUrl.fill(pr);
+    await edit("セッション", { url: issue });
+    await expect(individualUrl).toHaveValue(pr);
+    await expect(individual.getByLabel("作業区分")).toHaveValue("");
     await close();
     await page.getByRole("button", { name: /alpha.*19:05.*れい/ }).click();
     await edit("セッション", { url: issue });
@@ -1769,6 +1796,41 @@ test("Issue attribution: three sources, explicit edits, calendar regression and 
       "延べ 0h 25m · 実 0h 17m（推定を含む） · 終了不明 1件",
     );
     await expect(restartedAlpha).toContainText("3 セッション");
+
+    await reportToggle().click();
+    await mode("日");
+    reiEvent("late-conversation", 5, "AGENT_RUN_STARTED", "50", null);
+    await page
+      .getByRole("button", { name: /alpha.*19:50.*れい/ })
+      .click({ timeout: 40000 });
+    await edit("セッション", { url: other, category: "review" });
+    reiEvent("late-conversation", 6, "AGENT_RUN_COMPLETED", "55");
+    await expect(
+      dialog().getByText(/会話 ID が記録される前に保存した/),
+    ).toBeVisible({ timeout: 40000 });
+    const runEditor = await openEditor("セッション");
+    await expect(runEditor.getByLabel("GitHub の Issue・PR URL")).toHaveValue(
+      other,
+    );
+    await close();
+    await reportToggle().click();
+    await expect(restartedAlpha.locator(".work-totals")).toContainText(
+      "延べ 0h 25m · 実 0h 17m",
+    );
+    const lateRunRow = row(betaLabel);
+    await expect(lateRunRow.locator(".work-totals")).toHaveText(
+      "延べ 0h 5m · 実 0h 5m",
+    );
+    await lateRunRow.getByText(betaLabel, { exact: true }).click();
+    await lateRunRow
+      .getByRole("button", { name: /ターン詳細を開く · late-conversation/ })
+      .click();
+    await edit("セッション", "clear");
+    await close();
+    await expect(lateRunRow).toHaveCount(0);
+    await expect(restartedAlpha.locator(".work-totals")).toContainText(
+      "延べ 0h 30m · 実 0h 22m",
+    );
   } finally {
     await stop();
     db.close();
@@ -1777,6 +1839,7 @@ test("Issue attribution: three sources, explicit edits, calendar regression and 
 
 test("Rei SQLite: settings, WAL import, source detail, automatic append and restart", async () => {
   const reiRoot = path.join(root, "rei");
+  mkdirSync(path.join(logs, "sessions"), { recursive: true });
   mkdirSync(reiRoot, { recursive: true });
   writeFileSync(
     path.join(reiRoot, "projects.json"),

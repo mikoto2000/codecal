@@ -48,6 +48,46 @@ function assign(
   return { ...workKey(scope, turn), scope, target_id, category };
 }
 
+it("keeps an explicitly linked Rei run when its conversation ID arrives", () => {
+  const started = turn("late-session", "rei", 0, null);
+  const completed = {
+    ...started,
+    native_session_id: "conversation",
+    end: base + 10 * minute,
+    status: "completed" as const,
+  };
+  const sibling = {
+    ...turn("sibling", "rei", 5, 15),
+    native_session_id: completed.native_session_id,
+  };
+  const run = assign("session", started, 1, "design");
+  const conversation = assign("session", sibling, 3, "review");
+  const activity = indexActivity([completed, sibling], "UTC");
+  const report = (assignments: WorkAssignment[]) =>
+    collectGithubWork(
+      indexAttribution({ targets, assignments, parents: [] }),
+      activity,
+      [day],
+    ).map(({ target, parts }) => {
+      const items = [...parts.get(target.id)!.turns.values()];
+      return {
+        issue: target.id,
+        turns: items.map(({ turn }) => turn.id),
+        minutes: summarizeGithubWork(items).total_ms / minute,
+      };
+    });
+  expect(report([run, conversation])).toEqual([
+    { issue: 1, turns: ["late-session"], minutes: 10 },
+    { issue: 3, turns: ["sibling"], minutes: 10 },
+  ]);
+  expect(report([run, conversation, assign("turn", completed, null)])).toEqual([
+    { issue: 3, turns: ["sibling"], minutes: 10 },
+  ]);
+  expect(report([conversation])).toEqual([
+    { issue: 3, turns: ["late-session", "sibling"], minutes: 20 },
+  ]);
+});
+
 it("rolls up related PRs once with overlap, estimates, work categories, and unknown endings", () => {
   const codex = turn("a", "codex", 0, 10);
   const rei = {

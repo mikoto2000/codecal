@@ -253,10 +253,15 @@ impl Store {
                 };
                 let live = match scope {
                     WorkScope::Session => {
-                        // Rei's normalized session_id correlates one run's lifecycle.
-                        "SELECT EXISTS(SELECT 1 FROM turns WHERE source=? AND
-                            CASE WHEN source='rei' AND native_session_id IS NOT NULL
-                                 THEN 'native:' || native_session_id ELSE session_id END=?)"
+                        // A Rei run setting saved before the conversation was known
+                        // stays editable after a later event supplies the ID.
+                        "SELECT EXISTS(SELECT 1 FROM turns t WHERE t.source=?1 AND (
+                            CASE WHEN t.source='rei' AND t.native_session_id IS NOT NULL
+                                 THEN 'native:' || t.native_session_id ELSE t.session_id END=?2
+                            OR (t.source='rei' AND t.session_id=?2 AND EXISTS(
+                                SELECT 1 FROM work_assignments
+                                WHERE scope='session' AND source=t.source AND work_id=t.session_id))
+                        ))"
                     }
                     WorkScope::Turn => "SELECT EXISTS(SELECT 1 FROM turns WHERE source=? AND id=?)",
                 };

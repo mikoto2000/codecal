@@ -37,6 +37,105 @@ fn parent(store: &mut Store, pr_url: &str, issue_url: Option<&str>) -> Result<()
 }
 
 #[test]
+fn rei_run_assignment_remains_editable_after_a_late_conversation_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("rei");
+    let events = root.join("projects/example/events");
+    fs::create_dir_all(&events).unwrap();
+    let path = events.join("events.jsonl");
+    fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({
+                "id":"start","projectId":"example","runId":"run","version":1,
+                "type":"AGENT_RUN_STARTED","timestamp":"2026-11-20T10:00:00Z"
+            })
+        ),
+    )
+    .unwrap();
+    let db = tmp.path().join("app.db");
+    let mut store = Store::open(&db).unwrap();
+    store.sync_rei(&root).unwrap();
+    let started = store.snapshot("UTC").unwrap();
+    assert_eq!(started.turns.len(), 1);
+    assert_eq!(started.turns[0].native_session_id, None);
+    let run = WorkKey {
+        source: "rei".into(),
+        work_id: started.turns[0].session_id.clone(),
+    };
+    assign(
+        &mut store,
+        "session",
+        std::slice::from_ref(&run),
+        link(ISSUE, Some("design")),
+    )
+    .unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        "{}",
+        json!({
+            "id":"end","projectId":"example","runId":"run","sessionId":"conversation","version":1,
+            "type":"AGENT_RUN_COMPLETED","timestamp":"2026-11-20T10:10:00Z"
+        })
+    )
+    .unwrap();
+    store.sync_rei(&root).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&db).unwrap();
+    let completed = store.snapshot("UTC").unwrap();
+    assert_eq!(completed.turns.len(), 1);
+    assert_eq!(completed.turns[0].session_id, run.work_id);
+    assert_eq!(
+        completed.turns[0].native_session_id.as_deref(),
+        Some("conversation")
+    );
+    assert_eq!(completed.days[0].total_ms, 600000);
+    assert_eq!(completed.attribution.assignments.len(), 1);
+    assert_eq!(
+        completed.attribution.assignments[0].key.work_id,
+        run.work_id
+    );
+
+    let conversation = WorkKey {
+        source: "rei".into(),
+        work_id: "native:conversation".into(),
+    };
+    assign(&mut store, "session", &[conversation], link(OTHER, None)).unwrap();
+    assign(
+        &mut store,
+        "session",
+        std::slice::from_ref(&run),
+        link(ISSUE, Some("review")),
+    )
+    .unwrap();
+    let edited = store.snapshot_for_display().unwrap().attribution;
+    assert_eq!(edited.assignments.len(), 2);
+    assert_eq!(
+        edited
+            .assignments
+            .iter()
+            .find(|row| row.key.work_id == run.work_id)
+            .unwrap()
+            .category
+            .as_deref(),
+        Some("review")
+    );
+    assign(
+        &mut store,
+        "session",
+        std::slice::from_ref(&run),
+        json!({"mode":"clear"}),
+    )
+    .unwrap();
+    let remaining = store.snapshot_for_display().unwrap().attribution;
+    assert_eq!(remaining.assignments.len(), 1);
+    assert_eq!(remaining.assignments[0].key.work_id, "native:conversation");
+    assert!(assign(&mut store, "session", &[run], link(ISSUE, None)).is_err());
+}
+
+#[test]
 fn links_three_imported_sources_and_retains_assignments_across_rebuilds_and_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let codex = tmp.path().join("codex/sessions");

@@ -54,11 +54,20 @@ export function indexAttribution(attribution: Attribution | undefined) {
       assignment,
     ]),
   );
+  const editKey = (scope: WorkScope, turn: Turn): WorkKey => {
+    if (scope === "session" && turn.source === "rei") {
+      // A setting saved before Rei reported the conversation belongs to this run.
+      const run = { source: turn.source, work_id: turn.session_id };
+      if (assignments.has(assignmentKey(scope, run))) return run;
+    }
+    return workKey(scope, turn);
+  };
   return {
     targets,
     parents,
+    editKey,
     assignment(scope: WorkScope, turn: Turn): WorkAssignment | undefined {
-      return assignments.get(assignmentKey(scope, workKey(scope, turn)));
+      return assignments.get(assignmentKey(scope, editKey(scope, turn)));
     },
   };
 }
