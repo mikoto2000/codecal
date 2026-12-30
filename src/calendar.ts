@@ -115,6 +115,21 @@ export type IndexedDay = {
   projects: Record<string, number>;
   turnIds: Set<string>;
 };
+export type ActivityRange = { start: number; end: number };
+
+export function mergeActivityRanges(ranges: readonly ActivityRange[]) {
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
+  const merged: ActivityRange[] = [];
+  for (const range of sorted) {
+    const current = merged.at(-1);
+    if (current && range.start <= current.end) {
+      current.end = Math.max(current.end, range.end);
+    } else {
+      merged.push({ start: range.start, end: range.end });
+    }
+  }
+  return merged;
+}
 export function indexActivity(
   turns: Turn[],
   zone: string,
@@ -143,21 +158,10 @@ export function indexActivity(
       }
     }
   for (const day of index.values()) {
-    const ranges = day.segments
-      .filter((s) => !s.unknown)
-      .sort((a, b) => a.start - b.start);
-    let current: { start: number; end: number } | null = null;
-    for (const s of ranges) {
-      if (!current) {
-        current = { start: s.start, end: s.end };
-      } else if (s.start <= current.end) {
-        current.end = Math.max(current.end, s.end);
-      } else {
-        day.elapsed_ms += current.end - current.start;
-        current = { start: s.start, end: s.end };
-      }
-    }
-    if (current) day.elapsed_ms += current.end - current.start;
+    for (const range of mergeActivityRanges(
+      day.segments.filter((s) => !s.unknown),
+    ))
+      day.elapsed_ms += range.end - range.start;
   }
   return index;
 }

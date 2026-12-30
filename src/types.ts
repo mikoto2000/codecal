@@ -26,10 +26,45 @@ export type Day = {
 export type Snapshot = {
   projects: Project[];
   turns: Turn[];
+  attribution?: Attribution;
   days?: Day[];
   diagnostics: string[];
   diagnostics_total: number;
 };
+export type GithubTarget = {
+  id: number;
+  owner: string;
+  repo: string;
+  kind: "issue" | "pr";
+  number: number;
+};
+export type WorkScope = "session" | "turn";
+export type WorkCategory = "design" | "implementation" | "review";
+export type WorkKey = {
+  source: NonNullable<Turn["source"]>;
+  work_id: string;
+};
+export type WorkAssignment = WorkKey & {
+  scope: WorkScope;
+  target_id: number | null;
+  category: WorkCategory | null;
+};
+export type Attribution = {
+  targets: GithubTarget[];
+  assignments: WorkAssignment[];
+  parents: { pr_id: number; issue_id: number }[];
+};
+export type AssignmentChange =
+  | { mode: "link"; url: string; category: WorkCategory | null }
+  | { mode: "exclude" | "clear" };
+export type AttributionEdit =
+  | {
+      type: "assign";
+      scope: WorkScope;
+      keys: WorkKey[];
+      change: AssignmentChange;
+    }
+  | { type: "set_parent"; pr_url: string; issue_url: string | null };
 export type Config = {
   log_root: string;
   claude_enabled?: boolean;

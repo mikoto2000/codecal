@@ -23,7 +23,7 @@ fn new_database_has_separate_human_cache_schema() {
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('human_activity_sources','human_activity_records')", [], |r| r.get(0)).unwrap();
     assert_eq!(tables, 2);
@@ -857,7 +857,7 @@ fn migration_backup_excludes_human_cache_and_keeps_ai_settings() {
         PRAGMA user_version=3;").unwrap();
     drop(conn);
     drop(Store::open(&path).unwrap());
-    let backup = Connection::open(tmp.path().join("codecal.db.before-v4.bak")).unwrap();
+    let backup = Connection::open(tmp.path().join("codecal.db.before-v5.bak")).unwrap();
     assert_eq!(
         backup
             .query_row("SELECT count(*) FROM human_activity_records", [], |r| r

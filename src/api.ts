@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   Bootstrap,
+  AttributionEdit,
   Config,
   Snapshot,
   HumanActivityResponse,
@@ -48,6 +49,8 @@ export const api = {
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     }),
   snapshot: (timezone: string) => invoke<Snapshot>("snapshot", { timezone }),
+  editAttribution: (edit: AttributionEdit) =>
+    invoke<void>("edit_attribution", { edit }),
   sync: (human = true) =>
     invoke<{ files: number; bytes_read: number; warnings: string[] }>(
       "sync_logs",

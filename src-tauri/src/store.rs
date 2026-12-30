@@ -53,6 +53,7 @@ pub struct Turn {
 pub struct Snapshot {
     pub projects: Vec<Project>,
     pub turns: Vec<Turn>,
+    pub attribution: crate::attribution::Attribution,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub days: Vec<Day>,
     pub diagnostics: Vec<String>,
@@ -710,6 +711,7 @@ impl Store {
         Ok(Snapshot {
             projects,
             turns,
+            attribution: crate::attribution::Attribution::read(&self.conn)?,
             days,
             diagnostics,
             diagnostics_total,

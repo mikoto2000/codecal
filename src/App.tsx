@@ -33,6 +33,13 @@ import { HumanDayBars } from "./HumanDayBars";
 import { HumanDayList } from "./HumanDayList";
 import { humanKinds, humanLabels, type HumanSegment } from "./human-calendar";
 import { useTimelineZoom } from "./useTimelineZoom";
+import { GithubWorkView } from "./GithubWorkView";
+import { WorkAssignmentEditor } from "./WorkAssignmentEditor";
+import {
+  collectGithubWork,
+  indexAttribution,
+  sourceLabel,
+} from "./github-work";
 import {
   groupActivity,
   type ActivityGroup,
@@ -50,18 +57,13 @@ import {
   summarizeDays,
 } from "./calendar";
 import type {
+  AttributionEdit,
   Config,
   Project,
   Snapshot,
   Turn,
   HumanActivityKind,
 } from "./types";
-const sourceLabel = (turn: Turn) =>
-  turn.source === "claude"
-    ? "Claude Code"
-    : turn.source === "rei"
-      ? "れい"
-      : "Codex";
 const empty: Snapshot = {
   projects: [],
   turns: [],
@@ -188,6 +190,7 @@ export default function App({ initialDate }: { initialDate?: string }) {
   const [view, setView] = useState<CalendarView>("week"),
     [anchor, setAnchor] = useState(initialDate ?? DateTime.now().toISODate()!),
     [hidden, setHidden] = useState<Set<string>>(new Set());
+  const [showGithubWork, setShowGithubWork] = useState(false);
   const [hiddenHuman, setHiddenHuman] = useState<Set<HumanActivityKind>>(
     new Set(),
   );
@@ -235,11 +238,18 @@ export default function App({ initialDate }: { initialDate?: string }) {
       return ["UTC", "Asia/Tokyo", "Europe/London", "America/New_York"];
     }
   }, []);
-  const [selected, setSelected] = useState<Turn | null>(null),
+  const [selectedTurn, setSelected] = useState<Turn | null>(null),
     [selectedDay, setSelectedDay] = useState<string | null>(null),
     [showSettings, setShowSettings] = useState(false),
     [showDiagnostics, setShowDiagnostics] = useState(false),
     [excerpt, setExcerpt] = useState("");
+  const selected = useMemo(
+    () =>
+      selectedTurn &&
+      (data.turns.find((turn) => turn.id === selectedTurn.id) ?? selectedTurn),
+    [selectedTurn, data.turns],
+  );
+  const [savingAssignment, setSavingAssignment] = useState(false);
   const [metric, setMetric] = useState<"elapsed_ms" | "total_ms">("elapsed_ms"),
     [now, setNow] = useState(() => Date.now());
   const zone = config?.timezone ?? "UTC";
@@ -253,6 +263,15 @@ export default function App({ initialDate }: { initialDate?: string }) {
     const d = await api.snapshot(timezone);
     if (n === generation.current) setData(d);
   }, []);
+  const saveAssignment = async (edit: AttributionEdit) => {
+    setSavingAssignment(true);
+    try {
+      await api.editAttribution(edit);
+      await reload(zoneRef.current).catch((e) => setError(String(e)));
+    } finally {
+      setSavingAssignment(false);
+    }
+  };
   const synchronize = useCallback(
     async (human = true) => {
       setSyncing(true);
@@ -374,10 +393,13 @@ export default function App({ initialDate }: { initialDate?: string }) {
     visible: visibleHumanKinds,
   });
   const humanState = view === "month" ? humanSummary : human;
-  const visibleDays =
-    view === "month"
-      ? days.filter((d) => d.slice(0, 7) === anchor.slice(0, 7))
-      : days;
+  const visibleDays = useMemo(
+    () =>
+      view === "month"
+        ? days.filter((d) => d.slice(0, 7) === anchor.slice(0, 7))
+        : days,
+    [view, days, anchor],
+  );
   const humanBins = useMemo(() => {
     if (!human.bins)
       return buildHumanTimeBins(
@@ -450,9 +472,22 @@ export default function App({ initialDate }: { initialDate?: string }) {
     () => data.turns.filter((t) => !hidden.has(t.project_id)),
     [data.turns, hidden],
   );
+  const showCalendarTotals =
+    !showGithubWork && (filtered.length > 0 || !config?.human_activity_enabled);
   const activity = useMemo(
     () => indexActivity(filtered, zone),
     [filtered, zone],
+  );
+  const attribution = useMemo(
+    () => indexAttribution(data.attribution),
+    [data.attribution],
+  );
+  const githubRows = useMemo(
+    () =>
+      showGithubWork
+        ? collectGithubWork(attribution, activity, visibleDays)
+        : [],
+    [showGithubWork, attribution, activity, visibleDays],
   );
   const summary = useMemo(
     () => summarizeDays(activity, visibleDays),
@@ -892,6 +927,13 @@ export default function App({ initialDate }: { initialDate?: string }) {
                 月
               </button>
             </div>
+            <button
+              className="github-work-toggle"
+              aria-pressed={showGithubWork}
+              onClick={() => setShowGithubWork((current) => !current)}
+            >
+              Issue・PR
+            </button>
           </div>
         </header>
         {bootNotices.length > 0 && (
@@ -972,7 +1014,7 @@ export default function App({ initialDate }: { initialDate?: string }) {
             </button>
           </div>
         )}
-        {(filtered.length > 0 || !config.human_activity_enabled) && (
+        {showCalendarTotals && (
           <section className="summary-cards" aria-label="表示期間の集計">
             <div>
               <span>実稼働時間帯</span>
@@ -1004,7 +1046,7 @@ export default function App({ initialDate }: { initialDate?: string }) {
             </div>
           </section>
         )}
-        {config.human_activity_enabled && (
+        {!showGithubWork && config.human_activity_enabled && (
           <HumanTotals
             days={humanSummary.days}
             dates={visibleDays}
@@ -1070,7 +1112,8 @@ export default function App({ initialDate }: { initialDate?: string }) {
               />
             </div>
           </div>
-          {!loading &&
+          {!showGithubWork &&
+            !loading &&
             !syncing &&
             !human.loading &&
             summary.count === 0 &&
@@ -1116,7 +1159,15 @@ export default function App({ initialDate }: { initialDate?: string }) {
                 )}
               </div>
             )}
-          {view !== "month" ? (
+          {showGithubWork ? (
+            <GithubWorkView
+              rows={githubRows}
+              dates={visibleDays}
+              projects={projects}
+              zone={zone}
+              openTurn={openTurn}
+            />
+          ) : view !== "month" ? (
             <>
               <div className="timeline-controls">
                 <label>
@@ -1624,6 +1675,14 @@ export default function App({ initialDate }: { initialDate?: string }) {
               </button>
             ))}
           </div>
+          <WorkAssignmentEditor
+            scope="turn"
+            turns={selectedGroup.members.map(({ turn }) => turn)}
+            index={attribution}
+            title="ブロックの Issue・PR 紐付け"
+            saving={savingAssignment}
+            saveAssignment={saveAssignment}
+          />
         </Modal>
       )}
       {selected && (
@@ -1680,7 +1739,9 @@ export default function App({ initialDate }: { initialDate?: string }) {
                 ? "不明（稼働時間の集計対象外）"
                 : dateText(selected.end)}
             </dd>
-            <dt>稼働時間</dt>
+            <dt>
+              {selected.source === "claude" ? "推定稼働時間" : "稼働時間"}
+            </dt>
             <dd>
               {selected.end === null
                 ? "未確定"
@@ -1703,6 +1764,22 @@ export default function App({ initialDate }: { initialDate?: string }) {
             <dt>トークン使用量</dt>
             <dd>{selected.tokens?.toLocaleString() ?? "取得できません"}</dd>
           </dl>
+          <WorkAssignmentEditor
+            scope="turn"
+            turns={[selected]}
+            index={attribution}
+            title="ターンの Issue・PR 紐付け"
+            saving={savingAssignment}
+            saveAssignment={saveAssignment}
+          />
+          <WorkAssignmentEditor
+            scope="session"
+            turns={[selected]}
+            index={attribution}
+            title="セッションの Issue・PR 紐付け"
+            saving={savingAssignment}
+            saveAssignment={saveAssignment}
+          />
           <button
             onClick={() =>
               void api

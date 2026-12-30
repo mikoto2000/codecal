@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod attribution;
 pub mod claude;
 #[cfg(feature = "desktop")]
 mod desktop;

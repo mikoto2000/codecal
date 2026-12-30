@@ -3,6 +3,7 @@ import {
   expect,
   chromium,
   type Browser,
+  type Locator,
   type Page,
 } from "@playwright/test";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
@@ -15,6 +16,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { connect } from "node:net";
 import type {
   HumanActivityResponse,
   HumanSummaryResponse,
@@ -440,18 +442,41 @@ let page: Page;
 const event = (type: string, payload: unknown, timestamp: string) =>
   JSON.stringify({ type, payload, timestamp }) + "\n";
 const start = "2026-11-20T01:00:00Z";
-async function launch(waitForReady = true) {
+async function launch(waitForReady = true, dataRoot = root) {
+  // WebView2 can keep its debugging listener alive briefly after CodeCal exits.
+  await expect
+    .poll(
+      () =>
+        new Promise<boolean>((resolve) => {
+          const socket = connect(9223, "127.0.0.1");
+          const finish = (free: boolean) => {
+            socket.destroy();
+            resolve(free);
+          };
+          socket.once("connect", () => finish(false));
+          socket.once("error", (error: NodeJS.ErrnoException) =>
+            finish(error.code === "ECONNREFUSED"),
+          );
+          socket.setTimeout(1000, () => finish(false));
+        }),
+      {
+        timeout: 10000,
+        message: "Wait for the WebView2 port from the previous launch to close",
+      },
+    )
+    .toBe(true);
   const startupBegan = Date.now();
+  const data = path.join(dataRoot, "appdata");
   process = spawn(exe, [], {
     windowsHide: true,
     env: {
       ...globalThis.process.env,
-      CODEX_HOME: logs,
-      CLAUDE_CONFIG_DIR: path.join(root, "unused-claude"),
-      REI_DATA_DIR: path.join(root, "rei"),
-      APPDATA: appdata,
-      CODECAL_DATA_DIR: appdata,
-      WEBVIEW2_USER_DATA_FOLDER: path.join(root, "webview"),
+      CODEX_HOME: path.join(dataRoot, "logs"),
+      CLAUDE_CONFIG_DIR: path.join(dataRoot, "unused-claude"),
+      REI_DATA_DIR: path.join(dataRoot, "rei"),
+      APPDATA: data,
+      CODECAL_DATA_DIR: data,
+      WEBVIEW2_USER_DATA_FOLDER: path.join(dataRoot, "webview"),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9223",
     },
   });
@@ -1491,8 +1516,357 @@ test("grouped activity keeps gaps out of totals and opens every original turn", 
   }
 });
 
+test("Issue attribution: three sources, explicit edits, calendar regression and restart", async () => {
+  test.setTimeout(120000);
+  const dataRoot = path.join(root, "issue-39");
+  const sessions = path.join(dataRoot, "logs", "sessions");
+  const claude = path.join(dataRoot, "unused-claude", "projects", "synthetic");
+  const rei = path.join(dataRoot, "rei");
+  for (const directory of [sessions, claude, rei])
+    mkdirSync(directory, { recursive: true });
+  const time = (minute: string) => `2026-11-20T10:${minute}:00Z`;
+  const codex = (turnId: string, kind: string, minute: string) =>
+    event("event_msg", { type: kind, turn_id: turnId }, time(minute));
+  writeFileSync(
+    path.join(sessions, "codex.jsonl"),
+    event(
+      "session_meta",
+      { id: "issue-codex", cwd: "C:/synthetic/alpha" },
+      time("00"),
+    ) +
+      codex("issue-design", "task_started", "00") +
+      codex("issue-design", "task_complete", "10") +
+      codex("issue-unknown", "task_started", "27"),
+  );
+  writeFileSync(
+    path.join(sessions, "unlinked.jsonl"),
+    event(
+      "session_meta",
+      { id: "unlinked", cwd: "C:/synthetic/unlinked" },
+      time("30"),
+    ) +
+      codex("unlinked-turn", "task_started", "30") +
+      codex("unlinked-turn", "task_complete", "32"),
+  );
+  const claudeSession = "550e8400-e29b-41d4-a716-446655440000";
+  writeFileSync(
+    path.join(claude, `${claudeSession}.jsonl`),
+    [
+      ["user", "12"],
+      ["assistant", "16"],
+    ]
+      .map(([type, minute]) =>
+        JSON.stringify({
+          type,
+          uuid: type,
+          timestamp: time(minute),
+          sessionId: claudeSession,
+          cwd: "C:/synthetic/review",
+          message: { content: "synthetic Claude message" },
+        }),
+      )
+      .join("\n") + "\n",
+  );
+  writeFileSync(
+    path.join(rei, "projects.json"),
+    JSON.stringify({
+      projects: [{ id: "p", name: "alpha", path: "C:/synthetic/alpha" }],
+    }),
+  );
+  const db = new DatabaseSync(path.join(rei, "storage.db"));
+  db.exec(
+    "PRAGMA journal_mode=WAL; CREATE TABLE agent_events(project_id TEXT,sequence INTEGER,id TEXT,event_type TEXT,record TEXT,PRIMARY KEY(project_id,sequence)); CREATE TABLE turns(project_id TEXT,run_id TEXT,record TEXT);",
+  );
+  const insert = db.prepare("INSERT INTO agent_events VALUES('p',?,?,?,?)");
+  function reiEvent(
+    runId: string,
+    sequence: number,
+    type: string,
+    minute: string,
+    sessionId: string | null = "issue-rei",
+  ) {
+    const id = `${runId}-${type}`;
+    insert.run(
+      sequence,
+      id,
+      type,
+      JSON.stringify({
+        id,
+        version: 1,
+        runId,
+        sessionId,
+        projectId: "p",
+        type,
+        timestamp: time(minute),
+        payload: {},
+      }),
+    );
+  }
+  function reiRun(runId: string, sequence: number, start: string, end: string) {
+    reiEvent(runId, sequence, "AGENT_RUN_STARTED", start);
+    reiEvent(runId, sequence + 1, "AGENT_RUN_COMPLETED", end);
+  }
+  reiRun("issue-implementation", 1, "05", "15");
+  const issue = "https://github.com/demo/alpha/issues/39";
+  const pr = "https://github.com/demo/alpha/pull/39";
+  const other = "https://github.com/demo/beta/issues/39";
+  const dialog = () => page.getByRole("dialog");
+  const close = () =>
+    dialog().getByRole("button", { name: "閉じる", exact: true }).click();
+  const reportToggle = () =>
+    page.getByRole("button", { name: "Issue・PR", exact: true });
+  const row = (label: string) =>
+    page.locator(".github-work-row").filter({
+      has: page.locator("summary > strong").filter({ hasText: label }),
+    });
+  const mode = async (name: "日" | "週" | "月") => {
+    const button = page.getByRole("button", { name, exact: true });
+    await button.click();
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("main")).toHaveAttribute("aria-busy", "false");
+  };
+  const openEditor = async (scope: string) => {
+    const editor = dialog()
+      .locator(".work-editor")
+      .filter({
+        has: page
+          .locator("summary")
+          .filter({ hasText: `${scope}の Issue・PR 紐付け` }),
+      });
+    if ((await editor.getAttribute("open")) === null)
+      await editor.locator("summary").click();
+    return editor;
+  };
+  const edit = async (
+    scope: string,
+    action: { url: string; category?: string } | "exclude" | "clear",
+  ) => {
+    const editor = await openEditor(scope);
+    await editor
+      .getByLabel("操作")
+      .selectOption(typeof action === "string" ? action : "link");
+    if (typeof action !== "string") {
+      await editor.getByLabel("GitHub の Issue・PR URL").fill(action.url);
+      await editor.getByLabel("作業区分").selectOption(action.category ?? "");
+    }
+    await editor.getByRole("button", { name: "紐付けを保存" }).click();
+    await expect(editor.getByText("紐付けを保存しました。")).toBeVisible();
+  };
+  const setParent = async (prRow: Locator, url: string) => {
+    await prRow.getByText("集計先 Issue を編集", { exact: true }).click();
+    await prRow.getByLabel("集計先 Issue の URL").fill(url);
+    await prRow.getByRole("button", { name: "集計先を保存" }).click();
+  };
+  const begin = async () => {
+    await launch(true, dataRoot);
+    const guide = page.getByRole("button", {
+      name: "案内を閉じる",
+      exact: true,
+    });
+    if (await guide.isVisible()) await guide.click();
+    await page.getByLabel("表示日").fill("2026-11-20");
+  };
+  const alphaLabel = "demo/alpha Issue #39";
+  const prLabel = "demo/alpha PR #39";
+  const betaLabel = "demo/beta Issue #39";
+  try {
+    await begin();
+    const summary = page.getByRole("region", { name: "表示期間の集計" });
+    const alphaProject = page
+      .locator(".project-filter")
+      .filter({ hasText: "alpha" });
+    await expect(summary).toContainText("5 turns");
+    const weekBefore = await summary.innerText();
+    const projectBefore = await alphaProject.innerText();
+    await mode("月");
+    const cell = page.getByRole("button", {
+      name: "2026-11-20 0h 18m",
+      exact: true,
+    });
+    await expect(cell).toBeVisible();
+    const heatBefore = await cell.getAttribute("data-level");
+    await mode("日");
+    const dayBefore = await summary.innerText();
+
+    await page.getByRole("button", { name: /alpha.*2ターン/ }).click();
+    await edit("ブロック", { url: issue, category: "implementation" });
+    await close();
+    await page.getByLabel("ブロックの表示単位").selectOption("turn");
+    await page.getByRole("button", { name: /alpha.*19:00.*Codex/ }).click();
+    await edit("セッション", { url: issue });
+    await close();
+    await page.getByRole("button", { name: /alpha.*19:27.*Codex/ }).click();
+    const individual = await openEditor("ターン");
+    const individualUrl = individual.getByLabel("GitHub の Issue・PR URL");
+    await expect(individualUrl).toHaveValue(issue);
+    await edit("セッション", { url: other, category: "design" });
+    await expect(individualUrl).toHaveValue(other);
+    await expect(individual.getByLabel("作業区分")).toHaveValue("design");
+    await individualUrl.fill(pr);
+    await edit("セッション", { url: issue });
+    await expect(individualUrl).toHaveValue(pr);
+    await expect(individual.getByLabel("作業区分")).toHaveValue("");
+    await close();
+    await page.getByRole("button", { name: /alpha.*19:05.*れい/ }).click();
+    await edit("セッション", { url: issue });
+    await close();
+    await page.getByRole("button", { name: /review.*Claude Code/ }).click();
+    await edit("ターン", { url: pr, category: "review" });
+    await close();
+
+    expect(await summary.innerText()).toBe(dayBefore);
+    expect(await alphaProject.innerText()).toBe(projectBefore);
+    await mode("週");
+    expect(await summary.innerText()).toBe(weekBefore);
+    await mode("月");
+    await expect(cell).toHaveAttribute("data-level", heatBefore!);
+    await expect(cell).toContainText("5 turns");
+    await reportToggle().click();
+    await expect(page.locator(".github-work-row")).toHaveCount(2);
+    await row(prLabel).getByText(prLabel, { exact: true }).click();
+    await setParent(row(prLabel), issue);
+    await expect(page.locator(".github-work-row")).toHaveCount(1);
+    const alpha = row(alphaLabel);
+    await alpha.getByText(alphaLabel, { exact: true }).click();
+    await expect(alpha.locator(".work-totals")).toHaveText(
+      "延べ 0h 24m · 実 0h 16m（推定を含む） · 終了不明 1件",
+    );
+    await expect(alpha).toContainText("3 セッション");
+    await expect(
+      alpha.getByText("確定区間のみ · 延べ 0h 20m · 実 0h 15m", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(alpha.getByText(prLabel, { exact: true })).toBeVisible();
+    await expect(alpha.getByText(/実装・テスト/)).toHaveCount(2);
+    const actual = alpha.locator(".github-work-details > details").filter({
+      hasText: "実稼働時間帯（推定を含む）",
+    });
+    await actual.locator("summary").click();
+    await expect(
+      actual.getByText(
+        "2026-11-20 19:00:00 +09:00 〜 2026-11-20 19:16:00 +09:00",
+      ),
+    ).toBeVisible();
+    await expect(alpha.getByText(/未分類 · 終了不明/)).toBeVisible();
+    await alpha.getByText("終了不明の開始時刻 (1件)", { exact: true }).click();
+    await expect(alpha.getByText(/19:27:00 \+09:00 · Codex/)).toBeVisible();
+    await page.getByRole("checkbox", { name: "review を表示" }).uncheck();
+    await expect(alpha.locator(".work-totals")).toHaveText(
+      "延べ 0h 20m · 実 0h 15m · 終了不明 1件",
+    );
+    await page.getByRole("checkbox", { name: "review を表示" }).check();
+
+    const reiTurn = () =>
+      page.getByRole("button", {
+        name: /ターン詳細を開く · issue-implementation/,
+      });
+    await reiTurn().click();
+    await edit("ターン", { url: other, category: "implementation" });
+    await close();
+    await expect(page.locator(".github-work-row")).toHaveCount(2);
+    await expect(alpha.locator(".work-totals")).toHaveText(
+      "延べ 0h 14m · 実 0h 14m（推定を含む） · 終了不明 1件",
+    );
+    await row(betaLabel).getByText(betaLabel, { exact: true }).click();
+    await reiTurn().click();
+    await edit("ターン", "exclude");
+    await close();
+    await expect(page.locator(".github-work-row")).toHaveCount(1);
+    await reportToggle().click();
+    await mode("日");
+    await page.getByRole("button", { name: /alpha.*19:05.*れい/ }).click();
+    await edit("ターン", "clear");
+    await close();
+    await reportToggle().click();
+    await expect(alpha.locator(".work-totals")).toContainText(
+      "延べ 0h 24m · 実 0h 16m",
+    );
+
+    reiRun("issue-follow-up", 3, "45", "46");
+    await expect(alpha.locator(".work-totals")).toContainText(
+      "延べ 0h 25m · 実 0h 17m",
+      { timeout: 40000 },
+    );
+    await stop();
+    await begin();
+    await reportToggle().click();
+    const restartedAlpha = row(alphaLabel);
+    await expect(restartedAlpha.locator(".work-totals")).toHaveText(
+      "延べ 0h 25m · 実 0h 17m（推定を含む） · 終了不明 1件",
+    );
+    await expect(restartedAlpha).toContainText("3 セッション");
+
+    await reportToggle().click();
+    await mode("日");
+    reiEvent("late-conversation", 5, "AGENT_RUN_STARTED", "50", null);
+    await page
+      .getByRole("button", { name: /alpha.*19:50.*れい/ })
+      .click({ timeout: 40000 });
+    await edit("セッション", { url: other, category: "review" });
+    reiEvent("late-conversation", 6, "AGENT_RUN_COMPLETED", "55");
+    await expect(
+      dialog().getByText(/会話 ID が記録される前に保存した/),
+    ).toBeVisible({ timeout: 40000 });
+    const runEditor = await openEditor("セッション");
+    await expect(runEditor.getByLabel("GitHub の Issue・PR URL")).toHaveValue(
+      other,
+    );
+    await close();
+    await reportToggle().click();
+    await expect(restartedAlpha.locator(".work-totals")).toContainText(
+      "延べ 0h 25m · 実 0h 17m",
+    );
+    const lateRunRow = row(betaLabel);
+    await expect(lateRunRow.locator(".work-totals")).toHaveText(
+      "延べ 0h 5m · 実 0h 5m",
+    );
+    await lateRunRow.getByText(betaLabel, { exact: true }).click();
+    await lateRunRow
+      .getByRole("button", { name: /ターン詳細を開く · late-conversation/ })
+      .click();
+    await edit("セッション", "clear");
+    await close();
+    await expect(lateRunRow).toHaveCount(0);
+    await expect(restartedAlpha.locator(".work-totals")).toContainText(
+      "延べ 0h 30m · 実 0h 22m",
+    );
+
+    await reportToggle().click();
+    reiEvent("draft-conversation", 7, "AGENT_RUN_STARTED", "57", null);
+    await page
+      .getByRole("button", { name: /alpha.*19:57.*れい/ })
+      .click({ timeout: 40000 });
+    const draftEditor = await openEditor("セッション");
+    const draftUrl = draftEditor.getByLabel("GitHub の Issue・PR URL");
+    await expect(draftEditor.getByText(/この実行に適用します/)).toBeVisible();
+    await draftUrl.fill(other);
+    await draftEditor.getByLabel("作業区分").selectOption("review");
+    reiEvent("draft-conversation", 8, "AGENT_RUN_COMPLETED", "59");
+    await expect(
+      draftEditor.getByRole("button", { name: "この会話への適用を確認" }),
+    ).toBeVisible({ timeout: 40000 });
+    await expect(draftUrl).toHaveValue(other);
+    await expect(draftEditor.getByLabel("作業区分")).toHaveValue("review");
+    await expect(
+      draftEditor.getByRole("button", { name: "紐付けを保存" }),
+    ).toBeDisabled();
+    await draftUrl.press("Enter");
+    await close();
+    await reportToggle().click();
+    await expect(lateRunRow).toHaveCount(0);
+    await expect(restartedAlpha.locator(".work-totals")).toContainText(
+      "延べ 0h 32m · 実 0h 24m",
+    );
+  } finally {
+    await stop();
+    db.close();
+  }
+});
+
 test("Rei SQLite: settings, WAL import, source detail, automatic append and restart", async () => {
   const reiRoot = path.join(root, "rei");
+  mkdirSync(path.join(logs, "sessions"), { recursive: true });
   mkdirSync(reiRoot, { recursive: true });
   writeFileSync(
     path.join(reiRoot, "projects.json"),
@@ -1693,14 +2067,14 @@ test("database startup migrates v2 with backup and reopens compatible legacy v3"
     await stop();
     const current = new DatabaseSync(dbPath);
     expect(current.prepare("PRAGMA user_version").get()).toEqual({
-      user_version: 4,
+      user_version: 5,
     });
     expect(
       current
         .prepare("SELECT value FROM settings WHERE key='migration-test'")
         .get(),
     ).toEqual({ value: "preserved" });
-    const backup = new DatabaseSync(`${dbPath}.before-v4.bak`, {
+    const backup = new DatabaseSync(`${dbPath}.before-v5.bak`, {
       readOnly: true,
     });
     try {
